@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use summerset::{
-    ApiReply, ApiRequest, Command, CommandResult, CtrlReply, CtrlRequest, GenericEndpoint,
-    ReplicaId, ServerInfo, SmrProtocol,
+    ApiReply, ApiRequest, Command, CommandResult, CtrlReply, CtrlRequest, Faults,
+    GenericEndpoint, ReplicaId, ServerInfo, SmrProtocol,
 };
 use tempfile::TempDir;
 use tokio::net::TcpSocket;
@@ -101,6 +101,16 @@ impl Cluster {
         }
         let mut ep = cluster.ctrl_client().await;
         wait_servers(ep.as_mut(), |s| s.len() == population as usize).await;
+        cluster
+    }
+
+    async fn start_configs(protocol: SmrProtocol, configs: &[&str]) -> Self {
+        let mut cluster = Self::new(protocol, configs.len() as u8).await;
+        let mut ep = cluster.ctrl_client().await;
+        for (i, config) in configs.iter().enumerate() {
+            cluster.spawn_server(config);
+            wait_servers(ep.as_mut(), |s| s.len() == i + 1).await;
+        }
         cluster
     }
 
@@ -471,4 +481,50 @@ async fn snapshot_advances_start() {
     .await;
     wait_servers(ep.as_mut(), |s| s.values().all(|s| s.start_slot > 0)).await;
     assert_eq!(get(ep.as_mut(), "k4").await.as_deref(), Some("v"));
+}
+
+
+/// Regression test: a leader must not commit (and ack) a value before its
+/// own ballot/accept records are durable. With a slow disk on the leader,
+/// the two remote replies alone reach quorum, so the leader acks while its
+/// WAL still holds nothing but the file header. A power-loss crash then
+/// restarts it with bal_max_seen = 0 and it can regenerate the same ballot
+/// for a different value, forking the committed slot.
+#[tokio::test]
+async fn leader_acks_before_wal_durable() {
+    let no_step = format!("{FAST_HB}\ndisallow_step_up=true");
+    let leader_cfg = format!("{FAST_HB}\nlogger_sync=true");
+    let c = Cluster::start_configs(SmrProtocol::MultiPaxos,
+        &[&leader_cfg, &no_step, &no_step]).await;
+    let mut ep = c.client().await;
+    let info = wait_servers(ep.as_mut(), |s| s.values().any(|s| s.is_leader)).await;
+    let leader = *info.iter().find(|(_, s)| s.is_leader).unwrap().0;
+    assert_eq!(leader, 0);
+
+    // slow disk: every storage operation on the leader takes 300ms.
+    // NOTE: fault state is process-wide in in-process tests, so this also
+    // slows followers; the leader's WAL queue still lags furthest because
+    // it appends PrepareBal + AcceptData + CommitSlot for the slot.
+    ctrl(ep.as_mut(), CtrlRequest::InjectFaults {
+        servers: HashSet::from([leader]),
+        faults: Faults { disk_delay_ms: 300, ..Faults::default() },
+    }).await;
+
+    put(ep.as_mut(), "x", "A").await;
+
+    // power-loss crash immediately after the ack: unsynced WAL tail is lost
+    ctrl(ep.as_mut(), CtrlRequest::CrashServers {
+        servers: HashSet::from([leader]),
+        power_loss: true,
+    }).await;
+    ctrl(ep.as_mut(), CtrlRequest::InjectFaults {
+        servers: HashSet::from([leader]),
+        faults: Faults::default(),
+    }).await;
+
+    // the acked write must be recoverable from the leader's own WAL:
+    // its records must have survived the power loss
+    let size = std::fs::metadata(c.dir.path().join("1.wal")).unwrap().len();
+    assert!(size > 8,
+        "leader acked put x=A but power loss left its WAL at {size} bytes");
 }

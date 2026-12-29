@@ -232,7 +232,13 @@ impl MultiPaxosReplica {
                 // if quorum size reached, enter Accept phase for all instances
                 // at and after trigger_slot; for each entry, use the request
                 // batch value with the highest ballot number in quorum
-                if trigger_leader_bk.prepare_acks.count() >= self.quorum_cnt {
+                // quorum must include myself: my own ack is only counted
+                // after my PrepareBal record is durable, so proceeding on
+                // remote replies alone could use a ballot that a crash
+                // would forget and later regenerate for another value
+                if trigger_leader_bk.prepare_acks.count() >= self.quorum_cnt
+                    && trigger_leader_bk.prepare_acks.get(self.id)?
+                {
                     // update bal_prepared
                     debug_assert!(self.bal_prepared <= ballot);
                     self.bal_prepared = ballot;
@@ -475,7 +481,12 @@ impl MultiPaxosReplica {
             leader_bk.accept_acks.set(peer, true)?;
 
             // if quorum size reached, mark this instance as committed
-            if leader_bk.accept_acks.count() >= self.quorum_cnt {
+            // quorum must include myself: my own ack is only counted after
+            // my AcceptData record is durable, so committing on remote
+            // replies alone could ack a value my WAL does not yet hold
+            if leader_bk.accept_acks.count() >= self.quorum_cnt
+                && leader_bk.accept_acks.get(self.id)?
+            {
                 inst.status = Status::Committed;
                 pf_debug!("committed instance at slot {} bal {}", slot, inst.bal);
 
