@@ -198,12 +198,17 @@ where
     }
 
     /// Waits for the next logging result by receiving from the ack channel.
-    /// Failed actions, already logged by the logger, are skipped.
+    /// A failed action is propagated as an error (fail-stop): protocol
+    /// layers pair every submitted action with exactly one result callback
+    /// (e.g. `prep_inflight` counters), so silently skipping a failure
+    /// would leak that pairing and wedge the replica permanently.
     pub(crate) async fn get_result(&mut self) -> Result<(Ctx, LogResult<Ent>), SummersetError> {
         loop {
             match self.rx_ack.recv().await {
                 Some((Some(ctx), Ok(result))) => return Ok((ctx, result)),
-                Some((Some(_), Err(_))) => {}
+                Some((Some(_), Err(e))) => {
+                    return logged_err!("error of a log action: {}", e);
+                }
                 Some((None, _)) => pf_error!("unexpected result of a synchronous action"),
                 None => return logged_err!("ack channel has been closed"),
             }
@@ -227,7 +232,9 @@ where
             // action can be pending, so the first one without context is mine
             match self.rx_ack.recv().await {
                 Some((Some(ctx), Ok(result))) => old_results.push((ctx, result)),
-                Some((Some(_), Err(e))) => pf_error!("error of a log action: {}", e),
+                Some((Some(_), Err(e))) => {
+                    return logged_err!("error of a log action: {}", e);
+                }
                 Some((None, result)) => return Ok((old_results, result?)),
                 None => return logged_err!("ack channel has been closed"),
             }
