@@ -6,6 +6,24 @@ use crate::utils::SummersetError;
 
 // MultiPaxosReplica durable WAL logging
 impl MultiPaxosReplica {
+    /// Highest slot I have accepted, plus one. Unlike `accept_bar` (the
+    /// contiguous accepted prefix, which stops at the first hole), this
+    /// reflects accepted instances beyond a hole. Keyed on `voted`, which
+    /// survives the Accepting -> Preparing reset on receiving a Prepare.
+    /// `PrepareReply` reports
+    /// this value so that a new leader's `peer_accept_max` bounds every
+    /// possibly-committed slot, including ones past a hole in my log;
+    /// reporting the contiguous prefix would let the leader consider
+    /// itself caught up and serve stale lease reads.
+    fn highest_accepted_bar(&self) -> usize {
+        self.insts
+            .iter()
+            .rposition(|inst| inst.voted.0 > 0 || inst.status >= Status::Accepting)
+            .map_or(self.accept_bar, |idx| {
+                (self.start_slot + idx + 1).max(self.accept_bar)
+            })
+    }
+
     /// Handler of `PrepareBal` logging result chan recv.
     fn handle_logged_prepare_bal(
         &mut self,
@@ -58,7 +76,7 @@ impl MultiPaxosReplica {
                     endprep_slot,
                     inst.bal,
                     voted,
-                    self.accept_bar,
+                    self.highest_accepted_bar(),
                 )?;
             }
         } else {
@@ -77,7 +95,7 @@ impl MultiPaxosReplica {
                         endprep_slot,
                         ballot: inst.bal,
                         voted,
-                        accept_bar: self.accept_bar,
+                        accept_bar: self.highest_accepted_bar(),
                     },
                     source,
                 )?;
